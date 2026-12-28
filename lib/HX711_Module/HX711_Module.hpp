@@ -105,14 +105,43 @@ private:
     // Zero significa que nenhum pacote chegou desde o boot.
     uint32_t ultimoPacoteMs = 0;
 
+    // Instante da ultima leitura com checksum completo e valor aceito. E a
+    // referencia para aproveitar fragmentos.
+    uint32_t ultimaLeituraMs = 0;
+
     // Registra uma solicitacao de tara ou calibracao para quando a leitura
     // estabilizar. Retorna false se o sensor nao estiver ativo.
     bool agendar(uint8_t tipo, float peso);
 
     // Janela de tempo (ms) usada para decidir conectado/desconectado.
-    // Base: no log, S2 chega em todo ciclo e S1 a cada ~5-6 ciclos.
-    // 2000 ms cobre com folga (~3x) o maior intervalo observado do S1.
-    uint32_t janelaConexaoMs = 3000;
+    //
+    // Dimensionada sobre o ciclo de envio do transmissor (ver os blocos
+    // INTERVALO ENTRE ENVIOS e MEDICAO DO TEMPO DE AR em transmissor
+    // balanca/src/main.cpp): as duas plataformas dividem o mesmo canal em
+    // ALOHA puro, com ~28% de perda por colisao, e o ciclo de envio de la se
+    // ADAPTA ao tempo de ar que o modulo realmente tem -- de 220 ms (taxa no
+    // ar alta) a 1400 ms (2,4 kbps).
+    //
+    // Este numero tem de cobrir o PIOR caso dessa faixa, porque a taxa
+    // gravada nos modulos nao e conhecida. Declarar desconectado por engano
+    // nao e inofensivo: o sensor sai da soma, e o peso no visor perde uma
+    // plataforma inteira por um instante (alem de derrubar estavel() e
+    // bloquear a tara).
+    //
+    // No caso lento (2,4 kbps: ciclo de 990 ms, 28% de perda, um quadro
+    // recebido a cada ~1,4 s), a conta e quantas colisoes SEGUIDAS a janela
+    // aguenta antes de abrir um vao maior que ela:
+    //
+    //      janela    perdas seguidas necessarias    1 falso negativo a cada
+    //      3000 ms              3                        ~40 segundos
+    //      5000 ms              5                        ~9 minutos
+    //      8000 ms              8                        ~6,6 horas
+    //
+    // 8000 ms, entao. No caso rapido (ciclo de 312 ms) seriam 25 perdas
+    // seguidas, ou seja, nunca. O preco e o oposto: um transmissor que morre
+    // de verdade continua somando seu ultimo valor por ate 8 s antes de sair
+    // da conta.
+    uint32_t janelaConexaoMs = 8000;
 
 public:
 
@@ -129,6 +158,11 @@ public:
     bool leitura();
 
     bool processaString(String s);
+
+    // Aproveita um pacote cortado DEPOIS do valor ("S1-24870*7"). Atualiza
+    // apenas o peso exibido, e so quando o valor esta perto da ultima leitura
+    // com checksum completo. Retorna false se o fragmento nao serve.
+    bool processaFragmento(const String &s);
 
     //////////////////////////////////////////////////////////////////////////
     // STATUS
@@ -173,7 +207,7 @@ public:
 
     float getRaw();
 
-    // Valor bruto apos a mediana: e este, e nao getRaw(), que origina o peso.
+    // Valor bruto da ultima leitura aceita: e ele que origina tara e calibracao.
     float getRawFiltrado();
 
     float getKg();

@@ -114,15 +114,24 @@ static const uint8_t ESTAB_AMOSTRAS = 5;
 static const float ESTAB_TOLERANCIA_COUNTS = 600.0f;
 
 // Tempo que a leitura precisa permanecer dentro da tolerancia.
-// Com pacotes chegando a cada ~150-950 ms, 2000 ms garantem que a janela de
-// 5 amostras seja de fato preenchida com dados novos antes de declarar
-// estabilidade.
+// O ciclo de envio do transmissor se adapta ao tempo de ar do modulo (ver
+// MEDICAO DO TEMPO DE AR em transmissor balanca/src/main.cpp), entao o
+// intervalo entre pacotes recebidos vai de ~300 ms a ~1,9 s. 2000 ms seguem
+// valendo como tempo minimo dentro da tolerancia; no caso lento, quem manda
+// e a janela de 5 amostras, que leva ~9,5 s para se renovar inteira.
 static const uint32_t ESTAB_TEMPO_MS = 2000;
 
 // AGENDAMENTO
 // Tara e calibracao pedidas com a leitura instavel ficam pendentes ate
 // estabilizar. Passado este prazo a solicitacao e descartada.
-static const uint32_t PENDENCIA_TIMEOUT_MS = 10000;
+//
+// 20 s, e nao 10: no caso lento (modulos a 2,4 kbps, ~1,9 s entre pacotes),
+// encher a janela de 5 amostras depois de um movimento leva ~9,5 s, mais os
+// 2 s de ESTAB_TEMPO_MS. Em 10 s a pendencia expirava antes de a leitura ter
+// chance de estabilizar, e a tara pedida com o caminhao acabando de parar
+// era simplesmente descartada. Com o canal rapido a tara libera em ~4 s e
+// esta folga nao custa nada.
+static const uint32_t PENDENCIA_TIMEOUT_MS = 20000;
 
 static const uint8_t PEND_NENHUM = 0;
 static const uint8_t PEND_TARA = 1;
@@ -139,9 +148,12 @@ static uint8_t estabIndice[4] = {0, 0, 0, 0};
 // Instante em que a leitura entrou na tolerancia. Zero = fora dela.
 static uint32_t estabDesdeMs[4] = {0, 0, 0, 0};
 
-// Buffer de 3 amostras por sensor para a mediana.
-static float amostras[4][3];
-static uint8_t amostrasCount[4] = {0, 0, 0, 0};
+// APROVEITAMENTO DE FRAGMENTOS
+// Um pacote cortado depois do '*' trouxe o valor inteiro, mas so parte do
+// checksum. Como a conferencia e mais fraca, ele so vale perto de uma leitura
+// completa e recente. O ruido em campo entre pacotes fica abaixo de 80 counts.
+static const float FRAGMENTO_TOLERANCIA_COUNTS = 300.0f;
+static const uint32_t FRAGMENTO_IDADE_MAX_MS = 3000;
 
 // Leitura liquida minima para aceitar uma calibracao, em counts. Serve
 // apenas para barrar o caso degenerado, em que o sinal e indistinguivel
@@ -170,17 +182,6 @@ static bool fatorEscalaPlausivel(float fator)
 }
 
 /////////////////////////////////////////////////////////////////////////////
-// FILTRO: MEDIANA DE 3
-/////////////////////////////////////////////////////////////////////////////
-// Descarta o pico isolado e mantem o peso atualizado a cada pacote: o atraso
-// e de apenas uma amostra, ao contrario de mediana longa ou media movel.
-
-static float medianaDe3(float a, float b, float c)
-{
-    return max(min(a, b), min(max(a, b), c));
-}
-
-/////////////////////////////////////////////////////////////////////////////
 // ESTABILIDADE
 /////////////////////////////////////////////////////////////////////////////
 
@@ -193,7 +194,6 @@ static void resetarFiltros(int idx)
         return;
     }
 
-    amostrasCount[idx] = 0;
     estabCount[idx] = 0;
     estabIndice[idx] = 0;
     estabDesdeMs[idx] = 0;
@@ -606,35 +606,18 @@ bool SensorBalanca::processaString(String s)
         }
 
         //////////////////////////////////////////////////////////////////////
-        // FILTRO
+        // SEM FILTRO AQUI
         //////////////////////////////////////////////////////////////////////
+        // O transmissor ja envia o valor filtrado e o checksum barra o pacote
+        // corrompido. A mediana de 3 que existia aqui exigia dois pacotes bons
+        // para mostrar um peso novo, o que atrasava o visor em segundos.
 
-        float rawFiltrado = rawValue;
-
-        if (sensorIndex >= 0 && sensorIndex < 4)
-        {
-            amostras[sensorIndex][2] = amostras[sensorIndex][1];
-            amostras[sensorIndex][1] = amostras[sensorIndex][0];
-            amostras[sensorIndex][0] = rawValue;
-
-            if (amostrasCount[sensorIndex] < 3)
-            {
-                amostrasCount[sensorIndex]++;
-            }
-
-            if (amostrasCount[sensorIndex] == 3)
-            {
-                rawFiltrado = medianaDe3(amostras[sensorIndex][0],
-                                         amostras[sensorIndex][1],
-                                         amostras[sensorIndex][2]);
-            }
-        }
-
-        valorFiltrado = rawFiltrado;
+        valorFiltrado = rawValue;
+        ultimaLeituraMs = ultimoPacoteMs;
 
         // Em counts, para funcionar tambem antes da tara e independer do
         // fator de escala.
-        atualizarEstabilidade(sensorIndex, rawFiltrado);
+        atualizarEstabilidade(sensorIndex, valorFiltrado);
 
         //////////////////////////////////////////////////////////////////////
         // TARA AUTOMATICA DE PARTIDA
@@ -672,6 +655,76 @@ bool SensorBalanca::processaString(String s)
         return true;
     }
     return false;
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// PROCESSA FRAGMENTO
+/////////////////////////////////////////////////////////////////////////////
+// Formato aceito: <prefixo>[-]<digitos>*[<1 digito hex>]. O '*' prova que o
+// valor chegou ate o fim. So o peso exibido muda: tara, calibracao,
+// estabilidade e janela de conexao continuam exigindo checksum completo.
+
+bool SensorBalanca::processaFragmento(const String &s)
+{
+    if (!s.startsWith(prefixo) || !ready || ultimaLeituraMs == 0 ||
+        millis() - ultimaLeituraMs > FRAGMENTO_IDADE_MAX_MS)
+    {
+        return false;
+    }
+
+    int sep = s.indexOf('*');
+    int hexRecebidos = (int)s.length() - sep - 1;
+
+    if (sep < 0 || hexRecebidos > 1)
+    {
+        return false;
+    }
+
+    // Entre o prefixo e o '*' so pode haver sinal opcional e digitos.
+    int inicio = prefixo.length();
+    if (s[inicio] == '-')
+    {
+        inicio++;
+    }
+    if (inicio >= sep)
+    {
+        return false;
+    }
+    for (int i = inicio; i < sep; ++i)
+    {
+        if (s[i] < '0' || s[i] > '9')
+        {
+            return false;
+        }
+    }
+
+    // Chegou o primeiro digito do checksum: ele tem de conferir.
+    if (hexRecebidos == 1)
+    {
+        uint8_t calculado = 0;
+        for (int i = 0; i < sep; ++i)
+        {
+            calculado ^= (uint8_t)s[i];
+        }
+
+        if (strtol(s.c_str() + sep + 1, nullptr, 16) != (calculado >> 4))
+        {
+            return false;
+        }
+    }
+
+    float valor = atof(s.c_str() + prefixo.length());
+
+    if (valor == 0.0f ||
+        fabs(valor - valorFiltrado) > FRAGMENTO_TOLERANCIA_COUNTS)
+    {
+        return false;
+    }
+
+    pesoGramas = balanca.get_units(valor);
+    pesoKg = pesoGramas / 1000.0f;
+
+    return true;
 }
 
 /////////////////////////////////////////////////////////////////////////////

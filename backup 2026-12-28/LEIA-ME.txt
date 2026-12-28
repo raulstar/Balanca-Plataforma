@@ -1,0 +1,2 @@
+Copia dos arquivos originais do receptor, antes das mudancas de 2026-12-28.
+Para voltar atras: main.cpp vai em src, os dois HX711_Module vao em lib\HX711_Module.
